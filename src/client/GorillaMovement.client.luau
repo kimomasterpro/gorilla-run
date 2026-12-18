@@ -239,6 +239,33 @@ local function getCamera(): Camera?
 	return workspace.CurrentCamera
 end
 
+local function isCharacterFrozen(): boolean
+	return currentCharacter ~= nil and currentCharacter:GetAttribute("IsFrozen") == true
+end
+
+local function getSpeedMultiplier(): number
+	if currentCharacter then
+		local value = currentCharacter:GetAttribute("SpeedMultiplier")
+		if typeof(value) == "number" and value > 0 then
+			return value
+		end
+	end
+	return 1
+end
+
+local function syncMovementAttributes()
+	local humanoid = currentHumanoid
+	if not humanoid then
+		return
+	end
+	if isCharacterFrozen() then
+		pull.active = false
+		humanoid.WalkSpeed = 0
+	else
+		humanoid.WalkSpeed = CONFIG.BASE_WALK_SPEED * getSpeedMultiplier()
+	end
+end
+
 --------------------------------------------------------------------------------
 -- Feedback visual: destello/partículas en el punto de impacto
 --------------------------------------------------------------------------------
@@ -429,6 +456,11 @@ local function stepPull()
 		pull.active = false
 		return
 	end
+	if isCharacterFrozen() then
+		pull.active = false
+		humanoid.WalkSpeed = 0
+		return
+	end
 
 	local elapsed = os.clock() - pull.startTime
 	if elapsed >= CONFIG.PULL_DURATION then
@@ -461,6 +493,14 @@ local function startPull(direction: Vector3, peakSpeed: number)
 end
 
 local function applyImpulse(humanoid: Humanoid, root: BasePart, result: RaycastResult, look: Vector3, hand: Hand, now: number)
+	if isCharacterFrozen() then
+		pull.active = false
+		humanoid.WalkSpeed = 0
+		return
+	end
+
+	local speedMultiplier = getSpeedMultiplier()
+	local maxSpeed = CONFIG.MAX_SPEED * math.max(speedMultiplier, 1)
 	local current = root.AssemblyLinearVelocity
 	local currentHorizontal = Vector3.new(current.X, 0, current.Z)
 	local forward = flatLook(look, root)
@@ -471,10 +511,12 @@ local function applyImpulse(humanoid: Humanoid, root: BasePart, result: RaycastR
 		-- SUELO: jalón sostenido hacia adelante, sin brinco. La velocidad la
 		-- aplica stepPull() (aquí y luego cada Heartbeat durante PULL_DURATION).
 		local alpha, handMultiplier = updateCombo(hand, now)
-		local baseSpeed = CONFIG.PULL_SPEED + (CONFIG.PULL_COMBO_MAX_SPEED - CONFIG.PULL_SPEED) * alpha
+		local pullSpeed = CONFIG.PULL_SPEED * speedMultiplier
+		local pullComboMaxSpeed = CONFIG.PULL_COMBO_MAX_SPEED * speedMultiplier
+		local baseSpeed = pullSpeed + (pullComboMaxSpeed - pullSpeed) * alpha
 		-- Si ya ibas más rápido hacia adelante (p. ej. saliendo de una pared), no te frena
 		local alongForward = currentHorizontal:Dot(forward)
-		local peak = math.min(math.max(baseSpeed * handMultiplier, alongForward), CONFIG.MAX_SPEED)
+		local peak = math.min(math.max(baseSpeed * handMultiplier, alongForward), maxSpeed)
 
 		startPull(forward, peak)
 
@@ -484,18 +526,18 @@ local function applyImpulse(humanoid: Humanoid, root: BasePart, result: RaycastR
 		-- PARED / INCLINADA: cancela cualquier jalón y sube + rebota + toque de cámara
 		pull.active = false
 		-- (Y de la normal limitada a >= 0 para que un techo no te empuje hacia abajo)
-		local bounce = Vector3.new(normal.X, math.max(normal.Y, 0), normal.Z) * CONFIG.WALL_BOUNCE_FORCE
+		local bounce = Vector3.new(normal.X, math.max(normal.Y, 0), normal.Z) * (CONFIG.WALL_BOUNCE_FORCE * speedMultiplier)
 		local horizontal = currentHorizontal * CONFIG.INERTIA_KEEP
 			+ Vector3.new(bounce.X, 0, bounce.Z)
 			+ forward * CONFIG.WALL_LOOK_FORCE
-		local vertical = CONFIG.WALL_UPWARD_BOOST + bounce.Y + math.max(current.Y, 0) * CONFIG.INERTIA_KEEP * 0.5
+		local vertical = CONFIG.WALL_UPWARD_BOOST * speedMultiplier + bounce.Y + math.max(current.Y, 0) * CONFIG.INERTIA_KEEP * 0.5
 		newVelocity = horizontal + Vector3.yAxis * vertical
 
 		debugPrint("PARED/INCLINADA normal", normal)
 	end
 
-	if newVelocity.Magnitude > CONFIG.MAX_SPEED then
-		newVelocity = newVelocity.Unit * CONFIG.MAX_SPEED
+	if newVelocity.Magnitude > maxSpeed then
+		newVelocity = newVelocity.Unit * maxSpeed
 	end
 
 	-- Truco clave: salir del estado de suelo ANTES de fijar la velocidad para que
@@ -511,7 +553,7 @@ end
 local function useHand(hand: Hand)
 	local humanoid, root = currentHumanoid, currentRoot
 	local camera = getCamera()
-	if not humanoid or not root or not camera or humanoid.Health <= 0 then
+	if not humanoid or not root or not camera or humanoid.Health <= 0 or isCharacterFrozen() then
 		return
 	end
 
@@ -659,9 +701,12 @@ local function setupCharacter(character: Model)
 
 	-- Física base: lento al caminar, casi sin salto, más gravedad
 	workspace.Gravity = CONFIG.GRAVITY
-	humanoid.WalkSpeed = CONFIG.BASE_WALK_SPEED
 	humanoid.UseJumpPower = true
 	humanoid.JumpPower = CONFIG.JUMP_POWER
+	syncMovementAttributes()
+
+	table.insert(characterConnections, character:GetAttributeChangedSignal("IsFrozen"):Connect(syncMovementAttributes))
+	table.insert(characterConnections, character:GetAttributeChangedSignal("SpeedMultiplier"):Connect(syncMovementAttributes))
 
 	createHandPart(hands.Left)
 	createHandPart(hands.Right)
