@@ -13,19 +13,56 @@
 -- CONFIG: todo lo ajustable vive aquí
 --------------------------------------------------------------------------------
 local CONFIG = {
-	-- Fuerza (studs/s) del impulso principal, a lo largo de la dirección calculada.
-	PUSH_FORCE = 34,
+	----------------------------------------------------------------------------
+	-- SUELO (result.Normal.Y > GROUND_NORMAL_Y): jalón de agarre hacia adelante
+	----------------------------------------------------------------------------
+	-- Umbral de Normal.Y para considerar una superficie como "suelo".
+	GROUND_NORMAL_Y = 0.6,
 
-	-- Peso de la normal de la superficie golpeada dentro de la dirección del impulso.
-	-- Más alto = te "despega" más perpendicularmente de la superficie.
-	SURFACE_NORMAL_WEIGHT = 1.2,
+	-- Duración (segundos) del jalón sostenido tras agarrar el suelo.
+	PULL_DURATION = 0.18,
 
-	-- Peso de la dirección OPUESTA a la que mira la cámara (1 = como pide el diseño,
-	-- 0 = ignorar la cámara, negativo = empujar hacia donde miras).
-	LOOK_OPPOSITE_WEIGHT = 1,
+	-- Velocidad horizontal (studs/s) al inicio del jalón, sin ritmo.
+	PULL_SPEED = 42,
 
-	-- Empuje vertical extra (studs/s) sumado al impulso. Facilita wall-jump y escalar.
-	UPWARD_BOOST = 30,
+	-- Velocidad horizontal máxima (studs/s) del jalón con el ritmo al máximo
+	-- (alternando Izq -> Der dentro de COMBO_WINDOW).
+	PULL_COMBO_MAX_SPEED = 58,
+
+	-- Fracción de la velocidad pico que queda al final del jalón (curva ease-out).
+	-- Más alto = jalón más largo y constante. Con 0.7: ~6 studs sin combo y ~8.5 con combo máximo.
+	PULL_END_FRACTION = 0.7,
+
+	-- Velocidad (1/s) con la que la mano suelta el suelo y vuelve a su posición de reposo.
+	-- Más alto = regresa más rápido.
+	HAND_ANCHOR_RELEASE_SPEED = 14,
+
+	-- Fracción de PULL_DURATION que tarda la mano en llegar al punto de agarre.
+	HAND_GRAB_TIME_FRACTION = 0.25,
+
+	----------------------------------------------------------------------------
+	-- PARED / SUPERFICIE INCLINADA (result.Normal.Y <= GROUND_NORMAL_Y)
+	----------------------------------------------------------------------------
+	-- Impulso vertical (studs/s) para escalar.
+	WALL_UPWARD_BOOST = 44,
+
+	-- Rebote hacia afuera (studs/s) a lo largo de result.Normal.
+	WALL_BOUNCE_FORCE = 56,
+
+	-- Toque extra (studs/s) en la dirección horizontal de la cámara.
+	WALL_LOOK_FORCE = 14,
+
+	----------------------------------------------------------------------------
+	-- RITMO (combo al alternar manos en el suelo)
+	----------------------------------------------------------------------------
+	-- Ventana (segundos) entre zancadas de suelo para que cuente como ritmo.
+	COMBO_WINDOW = 0.6,
+
+	-- Alternancias consecutivas necesarias para el bonus máximo.
+	COMBO_MAX_STEPS = 6,
+
+	-- Multiplicador de la velocidad del jalón si repites la MISMA mano (rompe el combo).
+	SAME_HAND_MULTIPLIER = 0.8,
 
 	-- Alcance máximo (studs) del Spherecast desde la cámara.
 	MAX_REACH = 8,
@@ -36,11 +73,12 @@ local CONFIG = {
 	-- Cooldown (segundos) INDEPENDIENTE por mano. Corto para poder alternar Izq/Der.
 	HAND_COOLDOWN = 0.18,
 
-	-- Velocidad máxima total (studs/s) tras un impulso. Evita salir volando del mapa.
-	MAX_SPEED = 80,
+	-- Velocidad máxima (studs/s) tras un impulso o jalón. Evita salir volando del mapa.
+	-- Debe ser >= PULL_COMBO_MAX_SPEED.
+	MAX_SPEED = 90,
 
-	-- WalkSpeed base. Muy bajo para que el movimiento dependa de las manos.
-	BASE_WALK_SPEED = 4,
+	-- WalkSpeed base: caminar normal en lobby/tienda. Correr con manos llega a 40-58.
+	BASE_WALK_SPEED = 12,
 
 	-- Kick de FOV (grados extra) al golpear una superficie válida.
 	FOV_KICK = 9,
@@ -51,7 +89,7 @@ local CONFIG = {
 	----------------------------------------------------------------------------
 	-- Ajustes secundarios
 	----------------------------------------------------------------------------
-	-- Fracción de la inercia actual que se conserva (horizontal y vertical hacia arriba).
+	-- Fracción de la inercia horizontal que se conserva en paredes.
 	INERTIA_KEEP = 0.5,
 
 	-- Gravedad y salto base (más pesado y casi sin salto propio).
@@ -100,8 +138,12 @@ type Hand = {
 	side: number, -- -1 izquierda, 1 derecha
 	color: Color3,
 	readyAt: number,
+	mode: string, -- "idle" | "strike" (golpe rápido) | "anchor" (clavada en el suelo) | "release" (regresa)
 	animStart: number,
-	animTarget: Vector3?,
+	animTarget: Vector3?, -- objetivo del golpe rápido
+	anchorPoint: Vector3, -- punto del mundo donde queda clavada la mano
+	grabFrom: Vector3, -- posición de la mano al iniciar el agarre
+	lastPos: Vector3, -- última posición renderizada (para soltar suavemente)
 	part: Part?,
 	button: TextButton?,
 }
@@ -112,8 +154,12 @@ local hands: { [string]: Hand } = {
 		side = -1,
 		color = CONFIG.LEFT_HAND_COLOR,
 		readyAt = 0,
+		mode = "idle",
 		animStart = -math.huge,
 		animTarget = nil,
+		anchorPoint = Vector3.zero,
+		grabFrom = Vector3.zero,
+		lastPos = Vector3.zero,
 		part = nil,
 		button = nil,
 	},
@@ -122,8 +168,12 @@ local hands: { [string]: Hand } = {
 		side = 1,
 		color = CONFIG.RIGHT_HAND_COLOR,
 		readyAt = 0,
+		mode = "idle",
 		animStart = -math.huge,
 		animTarget = nil,
+		anchorPoint = Vector3.zero,
+		grabFrom = Vector3.zero,
+		lastPos = Vector3.zero,
 		part = nil,
 		button = nil,
 	},
@@ -136,6 +186,21 @@ local currentRoot: BasePart? = nil
 local castParams = RaycastParams.new()
 castParams.FilterType = Enum.RaycastFilterType.Exclude
 castParams.IgnoreWater = true
+
+-- Estado del ritmo de carrera (suelo)
+local combo = {
+	lastHand = nil :: Hand?,
+	lastTime = -math.huge,
+	count = 0,
+}
+
+-- Estado del jalón de agarre en el suelo (se avanza en Heartbeat)
+local pull = {
+	active = false,
+	startTime = 0,
+	direction = Vector3.zero,
+	peakSpeed = 0,
+}
 
 local setupToken = 0 -- invalida setups antiguos si el personaje cambia mientras esperamos
 local mouseLocked = true
@@ -241,6 +306,7 @@ local function createHandPart(hand: Hand)
 	part.Name = hand.label
 	part.Parent = fxFolder
 	hand.part = part
+	hand.mode = "idle"
 	hand.animStart = -math.huge
 	hand.animTarget = nil
 	hand.readyAt = 0
@@ -253,12 +319,25 @@ local function destroyHandParts()
 			hand.part = nil
 		end
 		hand.animTarget = nil
+		hand.mode = "idle"
 	end
 end
 
+-- Golpe rápido y vuelta (paredes y fallos)
 local function startHandAnimation(hand: Hand, target: Vector3)
+	hand.mode = "strike"
 	hand.animStart = os.clock()
 	hand.animTarget = target
+end
+
+-- Agarre del suelo: la mano llega al punto y se queda clavada en el mundo
+-- durante PULL_DURATION; luego se suelta y vuelve al reposo.
+local function startHandAnchor(hand: Hand, point: Vector3)
+	hand.mode = "anchor"
+	hand.animStart = os.clock()
+	hand.animTarget = nil
+	hand.anchorPoint = point
+	hand.grabFrom = hand.lastPos
 end
 
 -- 0 -> 1 rápido (empujón) y vuelve a 0 más lento
@@ -306,22 +385,115 @@ end
 --------------------------------------------------------------------------------
 -- Impulso
 --------------------------------------------------------------------------------
-local function applyImpulse(humanoid: Humanoid, root: BasePart, result: RaycastResult, look: Vector3)
-	-- Normal de la superficie + dirección opuesta a la cámara
-	local direction = result.Normal * CONFIG.SURFACE_NORMAL_WEIGHT - look * CONFIG.LOOK_OPPOSITE_WEIGHT
-	if direction.Magnitude < 1e-3 then
-		direction = result.Normal
+-- Dirección horizontal de la cámara (nunca NaN, aunque mires recto al suelo/cielo)
+local function flatLook(look: Vector3, root: BasePart): Vector3
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 0.05 then
+		flat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+	end
+	if flat.Magnitude < 1e-3 then
+		return Vector3.zAxis * -1
+	end
+	return flat.Unit
+end
+
+-- Actualiza el ritmo de carrera y devuelve (alpha 0..1, multiplicador de mano repetida)
+local function updateCombo(hand: Hand, now: number): (number, number)
+	local handMultiplier = 1
+	local inWindow = (now - combo.lastTime) <= CONFIG.COMBO_WINDOW
+
+	if combo.lastHand ~= nil and inWindow then
+		if combo.lastHand ~= hand then
+			combo.count = math.min(combo.count + 1, CONFIG.COMBO_MAX_STEPS)
+		else
+			-- Misma mano: impulso menor y se pierde el ritmo
+			handMultiplier = CONFIG.SAME_HAND_MULTIPLIER
+			combo.count = 0
+		end
+	else
+		combo.count = 0 -- ventana vencida o primera zancada
 	end
 
-	-- Empuje principal + empuje vertical extra
-	local impulse = direction.Unit * CONFIG.PUSH_FORCE + Vector3.yAxis * CONFIG.UPWARD_BOOST
+	combo.lastHand = hand
+	combo.lastTime = now
+	return combo.count / CONFIG.COMBO_MAX_STEPS, handMultiplier
+end
 
-	-- Inercia parcial: horizontal completa * factor, vertical solo si ya subías
+-- Avanza el jalón de agarre: velocidad horizontal con ease-out, Y raso, sin fricción del Humanoid
+local function stepPull()
+	if not pull.active then
+		return
+	end
+	local humanoid, root = currentHumanoid, currentRoot
+	if not humanoid or not root or humanoid.Health <= 0 then
+		pull.active = false
+		return
+	end
+
+	local elapsed = os.clock() - pull.startTime
+	if elapsed >= CONFIG.PULL_DURATION then
+		-- Fin del jalón: dejamos de fijar la velocidad y la inercia se apaga sola
+		pull.active = false
+		return
+	end
+
+	local alpha = elapsed / CONFIG.PULL_DURATION
+	local ease = 1 - (1 - alpha) * (1 - alpha) -- ease-out cuadrático
+	local speed = pull.peakSpeed * (1 - (1 - CONFIG.PULL_END_FRACTION) * ease)
+
+	-- Y: la actual en el aire; 0 si hay suelo. Forzar Freefall evita que el control de
+	-- suelo / la fricción del Humanoid se coma la velocidad horizontal.
+	local velocityY = root.AssemblyLinearVelocity.Y
+	if humanoid.FloorMaterial ~= Enum.Material.Air then
+		humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+		velocityY = 0
+	end
+
+	root.AssemblyLinearVelocity = pull.direction * speed + Vector3.yAxis * velocityY
+end
+
+local function startPull(direction: Vector3, peakSpeed: number)
+	pull.active = true
+	pull.startTime = os.clock()
+	pull.direction = direction
+	pull.peakSpeed = peakSpeed
+	stepPull() -- respuesta inmediata en el mismo frame del clic
+end
+
+local function applyImpulse(humanoid: Humanoid, root: BasePart, result: RaycastResult, look: Vector3, hand: Hand, now: number)
 	local current = root.AssemblyLinearVelocity
-	local keptHorizontal = Vector3.new(current.X, 0, current.Z) * CONFIG.INERTIA_KEEP
-	local keptVertical = Vector3.yAxis * (math.max(current.Y, 0) * CONFIG.INERTIA_KEEP)
+	local currentHorizontal = Vector3.new(current.X, 0, current.Z)
+	local forward = flatLook(look, root)
+	local normal = result.Normal
+	local newVelocity: Vector3
 
-	local newVelocity = impulse + keptHorizontal + keptVertical
+	if normal.Y > CONFIG.GROUND_NORMAL_Y then
+		-- SUELO: jalón sostenido hacia adelante, sin brinco. La velocidad la
+		-- aplica stepPull() (aquí y luego cada Heartbeat durante PULL_DURATION).
+		local alpha, handMultiplier = updateCombo(hand, now)
+		local baseSpeed = CONFIG.PULL_SPEED + (CONFIG.PULL_COMBO_MAX_SPEED - CONFIG.PULL_SPEED) * alpha
+		-- Si ya ibas más rápido hacia adelante (p. ej. saliendo de una pared), no te frena
+		local alongForward = currentHorizontal:Dot(forward)
+		local peak = math.min(math.max(baseSpeed * handMultiplier, alongForward), CONFIG.MAX_SPEED)
+
+		startPull(forward, peak)
+
+		debugPrint(("SUELO jalón combo=%d alpha=%.2f mult=%.2f pico=%.1f"):format(combo.count, alpha, handMultiplier, peak))
+		return
+	else
+		-- PARED / INCLINADA: cancela cualquier jalón y sube + rebota + toque de cámara
+		pull.active = false
+		-- (Y de la normal limitada a >= 0 para que un techo no te empuje hacia abajo)
+		local bounce = Vector3.new(normal.X, math.max(normal.Y, 0), normal.Z) * CONFIG.WALL_BOUNCE_FORCE
+		local horizontal = currentHorizontal * CONFIG.INERTIA_KEEP
+			+ Vector3.new(bounce.X, 0, bounce.Z)
+			+ forward * CONFIG.WALL_LOOK_FORCE
+		local vertical = CONFIG.WALL_UPWARD_BOOST + bounce.Y + math.max(current.Y, 0) * CONFIG.INERTIA_KEEP * 0.5
+		newVelocity = horizontal + Vector3.yAxis * vertical
+
+		debugPrint("PARED/INCLINADA normal", normal)
+	end
+
 	if newVelocity.Magnitude > CONFIG.MAX_SPEED then
 		newVelocity = newVelocity.Unit * CONFIG.MAX_SPEED
 	end
@@ -358,8 +530,13 @@ local function useHand(hand: Hand)
 		return
 	end
 
-	startHandAnimation(hand, result.Position + result.Normal * (CONFIG.HAND_SIZE * 0.5))
-	applyImpulse(humanoid, root, result, look)
+	local handPoint = result.Position + result.Normal * (CONFIG.HAND_SIZE * 0.5)
+	if result.Normal.Y > CONFIG.GROUND_NORMAL_Y then
+		startHandAnchor(hand, handPoint) -- queda clavada en el suelo durante el jalón
+	else
+		startHandAnimation(hand, handPoint)
+	end
+	applyImpulse(humanoid, root, result, look, hand, now)
 	spawnHitMarker(result.Position, result.Normal, hand.color)
 	fovOffset = math.max(fovOffset, CONFIG.FOV_KICK)
 end
@@ -394,16 +571,37 @@ local function onRenderStep(dt: number)
 			)).Position
 
 			local position = restPosition
-			local target = hand.animTarget
-			if target then
+
+			if hand.mode == "anchor" and (now - hand.animStart) >= CONFIG.PULL_DURATION then
+				hand.mode = "release" -- terminó el jalón: soltar el suelo
+			end
+
+			if hand.mode == "anchor" then
+				-- Llega rápido al punto y se queda clavada en coordenadas del MUNDO:
+				-- el cuerpo avanza y la mano se va quedando atrás respecto a la cámara.
+				local grabTime = math.max(CONFIG.PULL_DURATION * CONFIG.HAND_GRAB_TIME_FRACTION, 1e-3)
+				local grab = math.clamp((now - hand.animStart) / grabTime, 0, 1)
+				grab = 1 - (1 - grab) * (1 - grab)
+				position = hand.grabFrom:Lerp(hand.anchorPoint, grab)
+			elseif hand.mode == "release" then
+				-- Vuelve suavemente (exponencial) a su posición de reposo frente a la cámara
+				position = hand.lastPos:Lerp(restPosition, 1 - math.exp(-dt * CONFIG.HAND_ANCHOR_RELEASE_SPEED))
+				if (position - restPosition).Magnitude < 0.03 then
+					hand.mode = "idle"
+					position = restPosition
+				end
+			elseif hand.mode == "strike" then
+				local target = hand.animTarget
 				local alpha = (now - hand.animStart) / CONFIG.HAND_ANIM_TIME
-				if alpha >= 1 then
+				if target == nil or alpha >= 1 then
+					hand.mode = "idle"
 					hand.animTarget = nil
 				else
 					position = restPosition:Lerp(target, pushCurve(alpha))
 				end
 			end
 
+			hand.lastPos = position
 			part.CFrame = CFrame.new(position) * rotation
 			part.Transparency = mouseLocked and 0 or 1
 		end
@@ -429,10 +627,14 @@ local function cleanupCharacter()
 	end)
 
 	destroyHandParts()
+	pull.active = false
 	currentCharacter = nil
 	currentHumanoid = nil
 	currentRoot = nil
 	fovOffset = 0
+	combo.lastHand = nil
+	combo.lastTime = -math.huge
+	combo.count = 0
 end
 
 local function setupCharacter(character: Model)
@@ -472,6 +674,9 @@ local function setupCharacter(character: Model)
 			cleanupCharacter()
 		end
 	end))
+
+	-- El jalón de agarre se mantiene cada frame mientras dura PULL_DURATION
+	table.insert(characterConnections, RunService.Heartbeat:Connect(stepPull))
 
 	-- Después del script de cámara para que las manos usen el CFrame final
 	RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, onRenderStep)
