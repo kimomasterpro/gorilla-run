@@ -63,15 +63,14 @@ local RespawnMinionHook = hooksFolder:WaitForChild("RespawnMinion") :: BindableF
 local TriggerMonsterDefeatedVictoryHook = hooksFolder:WaitForChild("TriggerMonsterDefeatedVictory") :: BindableFunction
 local AwardCoinsHook = hooksFolder:WaitForChild("AwardCoins") :: BindableFunction
 local SetBossHealthHook = hooksFolder:WaitForChild("SetBossHealth") :: BindableFunction
+local ApplyTimedFreezeHook = hooksFolder:WaitForChild("ApplyTimedFreeze") :: BindableFunction
 
 --------------------------------------------------------------------------------
 -- Constantes y estado interno
 --------------------------------------------------------------------------------
-local DEFAULT_BASE_WALK_SPEED = 12
 local MAX_ORIGIN_OFFSET_FROM_HEAD = 16
 
 local lastFireTime: { [Player]: number } = {}
-local stunTokens: { [Player]: number } = {}
 
 --------------------------------------------------------------------------------
 -- Utilidades
@@ -97,36 +96,6 @@ end
 local function isFiniteVector(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z
 		and math.abs(v.X) < 1e6 and math.abs(v.Y) < 1e6 and math.abs(v.Z) < 1e6
-end
-
-local function setMonsterFreezeState(target: Player, frozen: boolean)
-	target:SetAttribute("IsFrozen", frozen)
-	local char = target.Character
-	if not char then
-		return
-	end
-	char:SetAttribute("IsFrozen", frozen)
-
-	local root = char:FindFirstChild("HumanoidRootPart")
-	local hum = char:FindFirstChildOfClass("Humanoid")
-
-	if root and root:IsA("BasePart") then
-		if frozen then
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-		end
-		root.Anchored = frozen
-	end
-
-	if hum then
-		if frozen then
-			hum.WalkSpeed = 0
-		else
-			local multAttr = target:GetAttribute("SpeedMultiplier")
-			local mult = if typeof(multAttr) == "number" and multAttr > 0 then multAttr else 1
-			hum.WalkSpeed = DEFAULT_BASE_WALK_SPEED * mult
-		end
-	end
 end
 
 local function findPlayerFromHitInstance(hitInstance: Instance): Player?
@@ -181,7 +150,6 @@ end
 PhaseValue.Changed:Connect(function(newPhase: string)
 	if newPhase ~= "Playing" then
 		table.clear(lastFireTime)
-		table.clear(stunTokens)
 		for _, player in Players:GetPlayers() do
 			player:SetAttribute("FreezeGunReadyAt", 0)
 		end
@@ -190,7 +158,6 @@ end)
 
 Players.PlayerRemoving:Connect(function(player: Player)
 	lastFireTime[player] = nil
-	stunTokens[player] = nil
 end)
 
 --------------------------------------------------------------------------------
@@ -350,10 +317,8 @@ FireFreezeGun.OnServerEvent:Connect(function(player: Player, aimOrigin: any, aim
 		return
 	end
 
-	-- Congelamiento temporal de FREEZE_GUN_STUN_DURATION segundos
-	local nextToken = (stunTokens[hitMonster] or 0) + 1
-	stunTokens[hitMonster] = nextToken
-	setMonsterFreezeState(hitMonster, true)
+	-- Congelamiento temporal unificado (sin desincronizar con Bebé de AimeP3 u otros freezes)
+	ApplyTimedFreezeHook:Invoke(hitMonster, GameConfig.FREEZE_GUN_STUN_DURATION)
 
 	MonsterFrozenEffect:FireAllClients({
 		Target = hitMonster,
@@ -377,17 +342,4 @@ FireFreezeGun.OnServerEvent:Connect(function(player: Player, aimOrigin: any, aim
 		"danger",
 		2.8
 	)
-
-	task.delay(GameConfig.FREEZE_GUN_STUN_DURATION, function()
-		if stunTokens[hitMonster] ~= nextToken then
-			return
-		end
-		if PhaseValue.Value ~= "Playing" or not hitMonster.Parent then
-			return
-		end
-		if hitMonster:GetAttribute("IsRespawning") == true then
-			return
-		end
-		setMonsterFreezeState(hitMonster, false)
-	end)
 end)

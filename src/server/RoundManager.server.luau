@@ -105,6 +105,11 @@ local RoundStateChanged = getOrCreateRemoteEvent(remotesFolder, "RoundStateChang
 local PlayerCaught = getOrCreateRemoteEvent(remotesFolder, "PlayerCaught")
 local ShowNotification = getOrCreateRemoteEvent(remotesFolder, "ShowNotification")
 local ShowOffer = getOrCreateRemoteEvent(remotesFolder, "ShowOffer")
+local CastModeVote = getOrCreateRemoteEvent(remotesFolder, "CastModeVote")
+local CastMapVote = getOrCreateRemoteEvent(remotesFolder, "CastMapVote")
+local VoteStateUpdated = getOrCreateRemoteEvent(remotesFolder, "VoteStateUpdated")
+local SetShopOpen = getOrCreateRemoteEvent(remotesFolder, "SetShopOpen")
+local PlayFinisherEffect = getOrCreateRemoteEvent(remotesFolder, "PlayFinisherEffect")
 
 local roundStateFolder = getOrCreateFolder(ReplicatedStorage, "RoundState")
 local PhaseValue = getOrCreateValue(roundStateFolder, "StringValue", "Phase", "Waiting") :: StringValue
@@ -115,12 +120,20 @@ local GlobalVisionActiveValue = getOrCreateValue(roundStateFolder, "BoolValue", 
 local BossHealthValue = getOrCreateValue(roundStateFolder, "NumberValue", "BossHealth", 0) :: NumberValue
 local BossMaxHealthValue = getOrCreateValue(roundStateFolder, "NumberValue", "BossMaxHealth", 0) :: NumberValue
 local BossNameValue = getOrCreateValue(roundStateFolder, "StringValue", "BossName", "") :: StringValue
+local VotesSurvivalValue = getOrCreateValue(roundStateFolder, "IntValue", "VotesSurvival", 0) :: IntValue
+local VotesInfectionValue = getOrCreateValue(roundStateFolder, "IntValue", "VotesInfection", 0) :: IntValue
+local VotesMapBackroomsValue = getOrCreateValue(roundStateFolder, "IntValue", "VotesMap_Backrooms", 0) :: IntValue
+local VotesMapBodegaValue = getOrCreateValue(roundStateFolder, "IntValue", "VotesMap_BodegaBackrooms", 0) :: IntValue
+local VotesMapCryoLabValue = getOrCreateValue(roundStateFolder, "IntValue", "VotesMap_CryoLab", 0) :: IntValue
+local SelectedMapNameValue = getOrCreateValue(roundStateFolder, "StringValue", "SelectedMapName", "") :: StringValue
+local NextMonsterNameValue = getOrCreateValue(roundStateFolder, "StringValue", "NextMonsterName", "") :: StringValue
 
 --------------------------------------------------------------------------------
 -- Estado interno del motor de rondas
 --------------------------------------------------------------------------------
 local currentPhase: GameConfig.RoundPhase = "Waiting"
 local currentMode: GameConfig.GameMode = GameConfig.DEFAULT_MODE
+local currentMapId: string = GameConfig.DEFAULT_MAP_ID
 local currentRoundId = 0
 local isSoloTestRound = false
 local mainBossPlayer: Player? = nil
@@ -129,6 +142,16 @@ local monsterDefeatedVictory = false
 local lastCatchTime: { [Player]: number } = {}
 local minionRespawnReadyAt: { [Player]: number } = {}
 local characterHealthConnections: { [Player]: RBXScriptConnection } = {}
+local timedFreezeUntil: { [Player]: number } = {}
+local timedFreezeTokens: { [Player]: number } = {}
+
+-- Bloque 4 & 6: votación doble (Modo + Mapa), tienda abierta y cola de próximo Monstruo
+local modeVotes: { [Player]: GameConfig.GameMode } = {}
+local mapVotes: { [Player]: string } = {}
+local playersInShop: { [Player]: boolean } = {}
+local intermissionRemaining = 0
+local intermissionFastForwarded = false
+local reservedNextMonster: Player? = nil
 
 --------------------------------------------------------------------------------
 -- Economía y estadísticas (leaderstats)
@@ -163,16 +186,89 @@ local function ensureLeaderstats(player: Player): (IntValue, IntValue)
 	return bananas :: IntValue, cazas :: IntValue
 end
 
--- Función centralizada de recompensas (lista para futuros multiplicadores VIP / 2x)
+local function getDataHook(name: string): BindableFunction?
+	local folder = ServerStorage:FindFirstChild("DataHooks")
+	if not folder then
+		return nil
+	end
+	local hook = folder:FindFirstChild(name)
+	if hook and hook:IsA("BindableFunction") then
+		return hook
+	end
+	return nil
+end
+
+local function getShopHook(name: string): BindableFunction?
+	local folder = ServerStorage:FindFirstChild("ShopHooks")
+	if not folder then
+		return nil
+	end
+	local hook = folder:FindFirstChild(name)
+	if hook and hook:IsA("BindableFunction") then
+		return hook
+	end
+	return nil
+end
+
+local function getMapHook(name: string): BindableFunction?
+	local folder = ServerStorage:FindFirstChild("MapHooks")
+	if not folder then
+		return nil
+	end
+	local hook = folder:FindFirstChild(name)
+	if hook and hook:IsA("BindableFunction") then
+		return hook
+	end
+	return nil
+end
+
+local function teleportPlayerToPosition(player: Player, targetPos: Vector3)
+	local char = player.Character
+	local root = if char then char:FindFirstChild("HumanoidRootPart") else nil
+	if not root or not root:IsA("BasePart") then
+		return
+	end
+	local wasAnchored = root.Anchored
+	root.Anchored = false
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = CFrame.new(targetPos + Vector3.new(0, 3.2, 0))
+	root.Anchored = wasAnchored
+end
+
+local function refundExactBananas(player: Player, amount: number)
+	if not player.Parent or amount <= 0 then
+		return
+	end
+	local addBananasHook = getDataHook("AddBananas")
+	if addBananasHook then
+		pcall(function()
+			addBananasHook:Invoke(player, amount)
+		end)
+	else
+		local bananas = ensureLeaderstats(player)
+		bananas.Value += amount
+	end
+end
+
+-- Función centralizada de recompensas (conectada a DataHooks para persistencia DataStore)
 local function GiveCoins(player: Player, amount: number): number
 	if not player.Parent or amount <= 0 then
 		return 0
 	end
-	local bananas = ensureLeaderstats(player)
 	local multiplierAttr = player:GetAttribute("CoinMultiplier")
 	local multiplier = if typeof(multiplierAttr) == "number" and multiplierAttr > 0 then multiplierAttr else 1
 	local finalAmount = math.max(1, math.floor(amount * multiplier + 0.5))
-	bananas.Value += finalAmount
+
+	local addBananasHook = getDataHook("AddBananas")
+	if addBananasHook then
+		pcall(function()
+			addBananasHook:Invoke(player, finalAmount)
+		end)
+	else
+		local bananas = ensureLeaderstats(player)
+		bananas.Value += finalAmount
+	end
 	return finalAmount
 end
 
@@ -180,8 +276,15 @@ local function addHuntCount(player: Player, delta: number)
 	if not player.Parent or delta == 0 then
 		return
 	end
-	local _, cazas = ensureLeaderstats(player)
-	cazas.Value += delta
+	local addCatchHook = getDataHook("AddCatch")
+	if addCatchHook then
+		pcall(function()
+			addCatchHook:Invoke(player, delta)
+		end)
+	else
+		local _, cazas = ensureLeaderstats(player)
+		cazas.Value += delta
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -387,6 +490,8 @@ local function applyRoleToCharacter(player: Player, character: Model)
 	local isGhost = player:GetAttribute("IsGhost") == true
 	local isFrozen = player:GetAttribute("IsFrozen") == true
 	local hasShield = player:GetAttribute("HasShield") == true
+	local hasNightVision = player:GetAttribute("HasNightVision") == true
+	local hasEMPInhibitor = player:GetAttribute("HasEMPInhibitor") == true
 	local freezeAmmoAttr = player:GetAttribute("FreezeAmmo")
 	local freezeAmmo = if typeof(freezeAmmoAttr) == "number" then freezeAmmoAttr else 0
 
@@ -404,6 +509,8 @@ local function applyRoleToCharacter(player: Player, character: Model)
 	setAttributeOnPlayerAndCharacter(player, "IsGhost", isGhost)
 	setAttributeOnPlayerAndCharacter(player, "IsFrozen", isFrozen)
 	setAttributeOnPlayerAndCharacter(player, "HasShield", hasShield)
+	setAttributeOnPlayerAndCharacter(player, "HasNightVision", hasNightVision)
+	setAttributeOnPlayerAndCharacter(player, "HasEMPInhibitor", hasEMPInhibitor)
 	setAttributeOnPlayerAndCharacter(player, "FreezeAmmo", freezeAmmo)
 	setAttributeOnPlayerAndCharacter(player, "IsRespawning", player:GetAttribute("IsRespawning") == true)
 
@@ -430,10 +537,23 @@ local function applyRoleToCharacter(player: Player, character: Model)
 	end
 end
 
-local function assignRole(player: Player, role: string, options: { IsFrozen: boolean?, IsGhost: boolean?, FreezeAmmo: number?, HasShield: boolean? }?)
+local function assignRole(
+	player: Player,
+	role: string,
+	options: {
+		IsFrozen: boolean?,
+		IsGhost: boolean?,
+		FreezeAmmo: number?,
+		HasShield: boolean?,
+		HasNightVision: boolean?,
+		HasEMPInhibitor: boolean?,
+	}?
+)
 	local isGhost = if options and options.IsGhost ~= nil then options.IsGhost else (role == "Ghost")
 	local isFrozen = if options and options.IsFrozen ~= nil then options.IsFrozen else false
 	local hasShield = if options and options.HasShield ~= nil then options.HasShield else false
+	local hasNightVision = if role == "Survivor" and options and options.HasNightVision == true then true else false
+	local hasEMPInhibitor = if role == "Survivor" and options and options.HasEMPInhibitor == true then true else false
 	local freezeAmmo = if options and options.FreezeAmmo ~= nil
 		then options.FreezeAmmo
 		elseif role == "Survivor" then GameConfig.FREEZE_GUN_AMMO
@@ -451,6 +571,8 @@ local function assignRole(player: Player, role: string, options: { IsFrozen: boo
 	setAttributeOnPlayerAndCharacter(player, "IsGhost", isGhost)
 	setAttributeOnPlayerAndCharacter(player, "IsFrozen", isFrozen)
 	setAttributeOnPlayerAndCharacter(player, "HasShield", hasShield)
+	setAttributeOnPlayerAndCharacter(player, "HasNightVision", hasNightVision)
+	setAttributeOnPlayerAndCharacter(player, "HasEMPInhibitor", hasEMPInhibitor)
 	setAttributeOnPlayerAndCharacter(player, "FreezeAmmo", freezeAmmo)
 	setAttributeOnPlayerAndCharacter(player, "IsRespawning", false)
 
@@ -679,8 +801,30 @@ local function handleCatch(attacker: Player, victim: Player, victimPos: Vector3)
 	end
 
 	if currentMode == "Survival" then
-		-- Modo Supervivencia: eliminación a fantasma con efecto de energía sin sangre
-		spawnEnergyBurst(victimPos, Color3.fromRGB(90, 225, 255), Color3.fromRGB(255, 255, 255))
+		-- Modo Supervivencia: Finisher equipado del Monstruo atacante + eliminación a fantasma
+		local equippedAttr = attacker:GetAttribute("EquippedFinisher")
+		local finisherId = if typeof(equippedAttr) == "string" and GameConfig.GetFinisherConfig(equippedAttr) ~= nil
+			then equippedAttr
+			else GameConfig.DEFAULT_FINISHER_ID
+
+		PlayFinisherEffect:FireAllClients(finisherId, victimPos, attacker.Character)
+
+		-- Reproducir animación 3D del Finisher si tiene AnimationId configurado
+		local finisherCfg = GameConfig.GetFinisherConfig(finisherId)
+		if finisherCfg and finisherCfg.AnimationId ~= "" and attacker.Character then
+			local attackerHum = attacker.Character:FindFirstChildOfClass("Humanoid")
+			local animator = if attackerHum then attackerHum:FindFirstChildOfClass("Animator") else nil
+			if animator then
+				pcall(function()
+					local anim = Instance.new("Animation")
+					anim.AnimationId = finisherCfg.AnimationId
+					local track = animator:LoadAnimation(anim)
+					track:Play()
+					Debris:AddItem(anim, 3)
+				end)
+			end
+		end
+
 		assignRole(victim, "Ghost", {
 			IsFrozen = false,
 			IsGhost = true,
@@ -801,6 +945,33 @@ RunService.Heartbeat:Connect(function()
 			local distance = (attackerPos - victimRoot.Position).Magnitude
 			if distance <= GameConfig.CATCH_DISTANCE then
 				lastCatchTime[attacker] = now
+
+				-- Bloque 6: Armadura de Pozole de Lavadero absorbe 1 golpe y otorga escudo temporal
+				if victim:GetAttribute("HasPozoleArmor") == true then
+					setAttributeOnPlayerAndCharacter(victim, "HasPozoleArmor", false)
+					setAttributeOnPlayerAndCharacter(victim, "HasShield", true)
+
+					local shield = Instance.new("ForceField")
+					shield.Name = "PozoleArmorShield"
+					shield.Visible = true
+					shield.Parent = victimChar
+
+					spawnEnergyBurst(victimRoot.Position, Color3.fromRGB(255, 130, 45), Color3.fromRGB(255, 225, 115))
+					notifyPlayer(victim, "🍲 ¡El Pozole de Lavadero absorbió el golpe!", "success", 3.5)
+					notifyPlayer(attacker, "🍲 ¡El Pozole de Lavadero absorbió el golpe!", "danger", 3.0)
+
+					local capturedRoundId = currentRoundId
+					task.delay(GameConfig.PRICHOS.POZOLE_ARMOR_SHIELD_ON_BREAK, function()
+						if shield.Parent then
+							shield:Destroy()
+						end
+						if victim.Parent and currentRoundId == capturedRoundId then
+							setAttributeOnPlayerAndCharacter(victim, "HasShield", false)
+						end
+					end)
+					break
+				end
+
 				handleCatch(attacker, victim, victimRoot.Position)
 				break
 			end
@@ -819,6 +990,38 @@ local function onCharacterAdded(player: Player, character: Model)
 	end
 
 	applyRoleToCharacter(player, character)
+
+	-- Bloque 6: si reaparece o entra en medio de una ronda activa, evitar quedar arriba en el Lobby;
+	-- y si entra en Waiting/Intermission antes de que existieran los SpawnLocations del Lobby, subirlo al Lobby.
+	if root:IsA("BasePart") then
+		if (currentPhase == "Hiding" or currentPhase == "Playing") and root.Position.Y > 100 then
+			local getSpawnsHook = getMapHook("GetActiveMapSpawns")
+			if getSpawnsHook then
+				local ok, spawns = pcall(function()
+					return getSpawnsHook:Invoke()
+				end)
+				if ok and typeof(spawns) == "table" then
+					local role = player:GetAttribute("Role")
+					local list = if typeof(role) == "string" and GameConfig.IsMonsterRole(role)
+						then spawns.Monsters
+						else spawns.Survivors
+					if typeof(list) == "table" and #list > 0 then
+						teleportPlayerToPosition(player, list[math.random(1, #list)])
+					end
+				end
+			end
+		elseif (currentPhase == "Waiting" or currentPhase == "Intermission" or currentPhase == "PostRound") and root.Position.Y < 120 then
+			local getLobbyHook = getMapHook("GetLobbySpawns")
+			if getLobbyHook then
+				local ok, lobbySpawns = pcall(function()
+					return getLobbyHook:Invoke()
+				end)
+				if ok and typeof(lobbySpawns) == "table" and #lobbySpawns > 0 then
+					teleportPlayerToPosition(player, lobbySpawns[math.random(1, #lobbySpawns)])
+				end
+			end
+		end
+	end
 
 	-- Si un Minion murió y reaparece antes de cumplir su RespawnDelay, lo retenemos brevemente
 	local readyAt = minionRespawnReadyAt[player]
@@ -905,12 +1108,65 @@ end
 local function onPlayerRemoving(player: Player)
 	lastCatchTime[player] = nil
 	minionRespawnReadyAt[player] = nil
+	timedFreezeUntil[player] = nil
+	timedFreezeTokens[player] = nil
+	modeVotes[player] = nil
+	mapVotes[player] = nil
+	playersInShop[player] = nil
+	if reservedNextMonster == player then
+		reservedNextMonster = nil
+		NextMonsterNameValue.Value = ""
+	end
 	if characterHealthConnections[player] then
 		characterHealthConnections[player]:Disconnect()
 		characterHealthConnections[player] = nil
 	end
 
 	task.defer(function()
+		if currentPhase == "Intermission" then
+			local sVotes, iVotes = 0, 0
+			for p, v in modeVotes do
+				if p.Parent then
+					if v == "Survival" then
+						sVotes += 1
+					elseif v == "Infection" then
+						iVotes += 1
+					end
+				else
+					modeVotes[p] = nil
+				end
+			end
+			local mBack, mBod, mCryo = 0, 0, 0
+			for p, m in mapVotes do
+				if p.Parent then
+					if m == "Backrooms" then
+						mBack += 1
+					elseif m == "BodegaBackrooms" then
+						mBod += 1
+					elseif m == "CryoLab" then
+						mCryo += 1
+					end
+				else
+					mapVotes[p] = nil
+				end
+			end
+			VotesSurvivalValue.Value = sVotes
+			VotesInfectionValue.Value = iVotes
+			VotesMapBackroomsValue.Value = mBack
+			VotesMapBodegaValue.Value = mBod
+			VotesMapCryoLabValue.Value = mCryo
+			VoteStateUpdated:FireAllClients({
+				Survival = sVotes,
+				Infection = iVotes,
+				Maps = {
+					Backrooms = mBack,
+					BodegaBackrooms = mBod,
+					CryoLab = mCryo,
+				},
+				TotalVoted = sVotes + iVotes,
+				TotalPlayers = #Players:GetPlayers(),
+			})
+		end
 		refreshSurvivorsAlive()
 		ensureMonsterExists()
 	end)
@@ -928,13 +1184,31 @@ end
 local function resetAllPlayersToLobby(respawnCharacters: boolean)
 	table.clear(lastCatchTime)
 	table.clear(minionRespawnReadyAt)
+	table.clear(timedFreezeUntil)
+	table.clear(timedFreezeTokens)
 
-	for _, player in Players:GetPlayers() do
+	local lobbySpawns: { Vector3 } = {}
+	local getLobbyHook = getMapHook("GetLobbySpawns")
+	if getLobbyHook then
+		local ok, result = pcall(function()
+			return getLobbyHook:Invoke()
+		end)
+		if ok and typeof(result) == "table" then
+			lobbySpawns = result
+		end
+	end
+
+	for idx, player in Players:GetPlayers() do
 		local wasGhost = player:GetAttribute("IsGhost") == true
 		player:SetAttribute("EMPEnergy", 0)
 		player:SetAttribute("GhostPingReadyAt", 0)
 		player:SetAttribute("GhostLightReadyAt", 0)
 		player:SetAttribute("HasShield", false)
+		player:SetAttribute("HasNightVision", false)
+		player:SetAttribute("HasEMPInhibitor", false)
+		player:SetAttribute("HasPozoleArmor", false)
+		player:SetAttribute("HasPozoleBoost", false)
+		player:SetAttribute("HasBabyProjectile", false)
 		player:SetAttribute("FreezeAmmo", 0)
 		player:SetAttribute("IsRespawning", false)
 		player:SetAttribute("UsedReviveThisRound", false)
@@ -944,6 +1218,8 @@ local function resetAllPlayersToLobby(respawnCharacters: boolean)
 			IsGhost = false,
 			FreezeAmmo = 0,
 			HasShield = false,
+			HasNightVision = false,
+			HasEMPInhibitor = false,
 		})
 
 		local character = player.Character
@@ -959,6 +1235,9 @@ local function resetAllPlayersToLobby(respawnCharacters: boolean)
 					end)
 				end
 			end)
+		elseif #lobbySpawns > 0 then
+			local targetSpawn = lobbySpawns[((idx - 1) % #lobbySpawns) + 1]
+			teleportPlayerToPosition(player, targetSpawn)
 		end
 	end
 end
@@ -999,6 +1278,149 @@ local function ensureCharactersSpawned(participants: { Player })
 end
 
 --------------------------------------------------------------------------------
+-- Votación doble (Modo + Mapa) en Intermisión y acelerado inteligente (Bloques 4 & 6)
+--------------------------------------------------------------------------------
+local function broadcastVoteCounts(): (number, number, { [string]: number })
+	local sVotes, iVotes = 0, 0
+	for p, vote in modeVotes do
+		if p.Parent then
+			if vote == "Survival" then
+				sVotes += 1
+			elseif vote == "Infection" then
+				iVotes += 1
+			end
+		else
+			modeVotes[p] = nil
+		end
+	end
+
+	local mapCounts: { [string]: number } = {
+		Backrooms = 0,
+		BodegaBackrooms = 0,
+		CryoLab = 0,
+	}
+	for p, mapId in mapVotes do
+		if p.Parent and mapCounts[mapId] ~= nil then
+			mapCounts[mapId] += 1
+		else
+			mapVotes[p] = nil
+		end
+	end
+
+	VotesSurvivalValue.Value = sVotes
+	VotesInfectionValue.Value = iVotes
+	VotesMapBackroomsValue.Value = mapCounts.Backrooms
+	VotesMapBodegaValue.Value = mapCounts.BodegaBackrooms
+	VotesMapCryoLabValue.Value = mapCounts.CryoLab
+
+	VoteStateUpdated:FireAllClients({
+		Survival = sVotes,
+		Infection = iVotes,
+		Maps = mapCounts,
+		TotalVoted = sVotes + iVotes,
+		TotalPlayers = #Players:GetPlayers(),
+	})
+	return sVotes, iVotes, mapCounts
+end
+
+local function checkIntermissionFastForward()
+	if currentPhase ~= "Intermission" or intermissionFastForwarded then
+		return
+	end
+	if intermissionRemaining <= GameConfig.INTERMISSION_FAST_FORWARD_TIME then
+		return
+	end
+
+	local allPlayers = Players:GetPlayers()
+	if #allPlayers <= 1 then
+		return
+	end
+
+	-- Todos deben haber votado Modo Y Mapa, y ninguno debe tener la tienda abierta
+	for _, p in allPlayers do
+		if modeVotes[p] == nil or mapVotes[p] == nil then
+			return
+		end
+		if playersInShop[p] == true then
+			return
+		end
+	end
+
+	intermissionFastForwarded = true
+	intermissionRemaining = GameConfig.INTERMISSION_FAST_FORWARD_TIME
+	TimeLeftValue.Value = intermissionRemaining
+	notifyAll(
+		("⚡ ¡Todos votaron Modo y Mapa! Comenzando en %d segundos..."):format(GameConfig.INTERMISSION_FAST_FORWARD_TIME),
+		"info",
+		3
+	)
+end
+
+CastModeVote.OnServerEvent:Connect(function(player: Player, mode: any)
+	if currentPhase ~= "Intermission" then
+		return
+	end
+	if mode ~= "Survival" and mode ~= "Infection" then
+		return
+	end
+	modeVotes[player] = mode :: GameConfig.GameMode
+	broadcastVoteCounts()
+	checkIntermissionFastForward()
+end)
+
+CastMapVote.OnServerEvent:Connect(function(player: Player, mapId: any)
+	if currentPhase ~= "Intermission" then
+		return
+	end
+	if typeof(mapId) ~= "string" or GameConfig.GetMapConfig(mapId) == nil then
+		return
+	end
+	mapVotes[player] = mapId
+	broadcastVoteCounts()
+	checkIntermissionFastForward()
+end)
+
+SetShopOpen.OnServerEvent:Connect(function(player: Player, isOpen: any)
+	if typeof(isOpen) ~= "boolean" then
+		return
+	end
+	if isOpen then
+		playersInShop[player] = true
+	else
+		playersInShop[player] = nil
+		checkIntermissionFastForward()
+	end
+end)
+
+local function resolveWinningMap(mapCounts: { [string]: number }): string
+	local bestCount = -1
+	local winners: { string } = {}
+	for _, mapCfg in GameConfig.MAPS do
+		local c = mapCounts[mapCfg.Id] or 0
+		if c > bestCount then
+			bestCount = c
+			winners = { mapCfg.Id }
+		elseif c == bestCount then
+			table.insert(winners, mapCfg.Id)
+		end
+	end
+	if #winners == 0 then
+		return GameConfig.DEFAULT_MAP_ID
+	end
+	return winners[math.random(1, #winners)]
+end
+
+local function clearVotesState()
+	table.clear(modeVotes)
+	table.clear(mapVotes)
+	VotesSurvivalValue.Value = 0
+	VotesInfectionValue.Value = 0
+	VotesMapBackroomsValue.Value = 0
+	VotesMapBodegaValue.Value = 0
+	VotesMapCryoLabValue.Value = 0
+end
+
+--------------------------------------------------------------------------------
 -- Bucle principal de rondas
 --------------------------------------------------------------------------------
 local function runRoundLoop()
@@ -1010,6 +1432,8 @@ local function runRoundLoop()
 		------------------------------------------------------------------------
 		setGlobalVision(false)
 		SurvivorsAliveValue.Value = 0
+		SelectedMapNameValue.Value = ""
+		clearVotesState()
 		if #Players:GetPlayers() < getRequiredPlayers() then
 			setPhase("Waiting", 0)
 			while #Players:GetPlayers() < getRequiredPlayers() do
@@ -1018,25 +1442,79 @@ local function runRoundLoop()
 		end
 
 		------------------------------------------------------------------------
-		-- 2. INTERMISSION
+		-- 2. INTERMISSION (con votación doble Modo + Mapa y acelerado inteligente)
 		------------------------------------------------------------------------
+		clearVotesState()
+		SelectedMapNameValue.Value = ""
+		intermissionFastForwarded = false
+		broadcastVoteCounts()
 		GameModeValue.Value = currentMode
 		setGlobalVision(false)
 		SurvivorsAliveValue.Value = 0
-		setPhase("Intermission", GameConfig.INTERMISSION_TIME)
+
+		local initialIntermission = if GameConfig.SOLO_TEST_MODE and #Players:GetPlayers() == 1
+			then GameConfig.INTERMISSION_TIME_SOLO
+			else GameConfig.INTERMISSION_TIME
+		intermissionRemaining = initialIntermission
+		setPhase("Intermission", intermissionRemaining)
 
 		local aborted = false
-		for remaining = GameConfig.INTERMISSION_TIME, 1, -1 do
+		while intermissionRemaining > 0 do
 			if #Players:GetPlayers() < getRequiredPlayers() then
 				aborted = true
 				break
 			end
-			TimeLeftValue.Value = remaining
-			task.wait(1)
+			TimeLeftValue.Value = intermissionRemaining
+			for _ = 1, 5 do
+				task.wait(0.2)
+				if #Players:GetPlayers() < getRequiredPlayers() then
+					aborted = true
+					break
+				end
+				checkIntermissionFastForward()
+				if intermissionRemaining < TimeLeftValue.Value then
+					TimeLeftValue.Value = intermissionRemaining
+				end
+			end
+			if aborted then
+				break
+			end
+			intermissionRemaining -= 1
 		end
 
 		if aborted then
+			clearVotesState()
+			local clearPending = getShopHook("ClearAllPendingEquipment")
+			if clearPending then
+				pcall(function()
+					clearPending:Invoke(true)
+				end)
+			end
 			continue
+		end
+
+		-- Resolver modo y mapa ganadores por votación (empate = azar)
+		local sVotes, iVotes, mapCounts = broadcastVoteCounts()
+		if sVotes > iVotes then
+			currentMode = "Survival"
+		elseif iVotes > sVotes then
+			currentMode = "Infection"
+		else
+			currentMode = if math.random(1, 2) == 1 then "Survival" else "Infection"
+		end
+		GameModeValue.Value = currentMode
+
+		currentMapId = resolveWinningMap(mapCounts)
+		local selectedMapCfg = GameConfig.GetMapConfig(currentMapId)
+		SelectedMapNameValue.Value = if selectedMapCfg then selectedMapCfg.Name else currentMapId
+		clearVotesState()
+
+		-- Cargar el mapa ganador en Workspace.ActiveMap ANTES de teletransportar y pasar a Hiding
+		local loadMapHook = getMapHook("LoadMap")
+		if loadMapHook then
+			pcall(function()
+				loadMapHook:Invoke(currentMapId)
+			end)
 		end
 
 		------------------------------------------------------------------------
@@ -1075,7 +1553,20 @@ local function runRoundLoop()
 
 		isSoloTestRound = GameConfig.SOLO_TEST_MODE and (#activeParticipants == 1)
 
-		local monsterPlayer = activeParticipants[math.random(1, #activeParticipants)]
+		-- Priorizar jugador reservado en cola "Ser Monstruo la próxima ronda"
+		local monsterPlayer: Player
+		if reservedNextMonster ~= nil
+			and reservedNextMonster.Parent ~= nil
+			and table.find(activeParticipants, reservedNextMonster) ~= nil
+		then
+			monsterPlayer = reservedNextMonster
+			reservedNextMonster = nil
+			NextMonsterNameValue.Value = ""
+		else
+			reservedNextMonster = nil
+			NextMonsterNameValue.Value = ""
+			monsterPlayer = activeParticipants[math.random(1, #activeParticipants)]
+		end
 		-- Soporte preparado para pase/producto Monstruo Alfa (10 R$)
 		local monsterRole: string = "Monster"
 		if monsterPlayer:GetAttribute("NextRoundApex") == true then
@@ -1083,21 +1574,78 @@ local function runRoundLoop()
 			monsterPlayer:SetAttribute("NextRoundApex", false)
 		end
 
+		local consumePendingHook = getShopHook("ConsumePendingEquipment")
+		local extraAmmoCfg = GameConfig.GetEquipmentConfig("ExtraAmmo")
+		local maxTotalAmmo = if extraAmmoCfg and extraAmmoCfg.MaxTotalAmmo then extraAmmoCfg.MaxTotalAmmo else 4
+
 		for _, player in activeParticipants do
+			local pending: { ExtraAmmo: number, NightVision: boolean, EMPInhibitor: boolean, TotalSpent: number }? = nil
+			if consumePendingHook then
+				local ok, order = pcall(function()
+					return consumePendingHook:Invoke(player)
+				end)
+				if ok and typeof(order) == "table" then
+					pending = order
+				end
+			end
+
 			if player == monsterPlayer then
+				-- Si compró equipamiento pre-ronda y salió Monstruo, reembolsamos sus Bananas automáticamente
+				if pending and pending.TotalSpent > 0 then
+					refundExactBananas(player, pending.TotalSpent)
+					notifyPlayer(
+						player,
+						("Fuiste elegido Monstruo: reembolsamos tus %d Bananas de equipamiento"):format(pending.TotalSpent),
+						"reward",
+						4.5
+					)
+				end
 				assignRole(player, monsterRole, {
 					IsFrozen = true,
 					IsGhost = false,
 					FreezeAmmo = 0,
 					HasShield = false,
+					HasNightVision = false,
+					HasEMPInhibitor = false,
 				})
 			else
+				local bonusAmmo = if pending then pending.ExtraAmmo else 0
+				local startAmmo = math.min(maxTotalAmmo, GameConfig.FREEZE_GUN_AMMO + bonusAmmo)
 				assignRole(player, "Survivor", {
 					IsFrozen = false,
 					IsGhost = false,
-					FreezeAmmo = GameConfig.FREEZE_GUN_AMMO,
+					FreezeAmmo = startAmmo,
 					HasShield = false,
+					HasNightVision = if pending then pending.NightVision else false,
+					HasEMPInhibitor = if pending then pending.EMPInhibitor else false,
 				})
+			end
+		end
+
+		-- Teletransportar Sobrevivientes a SurvivorSpawns y Monstruo a MonsterSpawn
+		local mapSpawns: { Survivors: { Vector3 }, Monsters: { Vector3 } } = { Survivors = {}, Monsters = {} }
+		local getMapSpawnsHook = getMapHook("GetActiveMapSpawns")
+		if getMapSpawnsHook then
+			local ok, result = pcall(function()
+				return getMapSpawnsHook:Invoke()
+			end)
+			if ok and typeof(result) == "table" then
+				mapSpawns = result
+			end
+		end
+
+		local survivorIdx = 0
+		for _, player in activeParticipants do
+			if player == monsterPlayer then
+				if #mapSpawns.Monsters > 0 then
+					teleportPlayerToPosition(player, mapSpawns.Monsters[1])
+				end
+			else
+				survivorIdx += 1
+				if #mapSpawns.Survivors > 0 then
+					local sp = mapSpawns.Survivors[((survivorIdx - 1) % #mapSpawns.Survivors) + 1]
+					teleportPlayerToPosition(player, sp)
+				end
 			end
 		end
 
@@ -1146,6 +1694,13 @@ local function runRoundLoop()
 		end
 
 		if aborted then
+			local unloadMapHook = getMapHook("UnloadMap")
+			if unloadMapHook then
+				pcall(function()
+					unloadMapHook:Invoke()
+				end)
+			end
+			SelectedMapNameValue.Value = ""
 			resetAllPlayersToLobby(false)
 			continue
 		end
@@ -1218,6 +1773,13 @@ local function runRoundLoop()
 		if aborted then
 			setGlobalVision(false)
 			setMainBoss(nil)
+			local unloadMapHook = getMapHook("UnloadMap")
+			if unloadMapHook then
+				pcall(function()
+					unloadMapHook:Invoke()
+				end)
+			end
+			SelectedMapNameValue.Value = ""
 			resetAllPlayersToLobby(false)
 			continue
 		end
@@ -1301,7 +1863,15 @@ local function runRoundLoop()
 			task.wait(1)
 		end
 
-		-- Restaurar tamaños, atributos y personajes antes de alternar modo
+		-- Descargar mapa, restaurar iluminación de Lobby y devolver a todos al Lobby
+		local unloadMapHook = getMapHook("UnloadMap")
+		if unloadMapHook then
+			pcall(function()
+				unloadMapHook:Invoke()
+			end)
+		end
+		SelectedMapNameValue.Value = ""
+
 		resetAllPlayersToLobby(true)
 		currentMode = GameConfig.GetNextMode(currentMode)
 		GameModeValue.Value = currentMode
@@ -1322,45 +1892,52 @@ local function findSafestPointFromMonsters(): Vector3
 		end
 	end
 
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	local exclude: { Instance } = {}
-	for _, p in Players:GetPlayers() do
-		if p.Character then
-			table.insert(exclude, p.Character)
-		end
-	end
-	rayParams.FilterDescendantsInstances = exclude
-
 	local candidates: { Vector3 } = {}
 
-	-- 1) SpawnLocations existentes en el mapa
-	for _, desc in workspace:GetDescendants() do
-		if desc:IsA("SpawnLocation") then
-			table.insert(candidates, desc.Position + Vector3.new(0, 3, 0))
-		end
-	end
-
-	-- 2) Anillo de puntos seguros alrededor del centro del mapa proyectados al suelo
-	local center = Vector3.new(0, 0, 0)
-	local baseplate = workspace:FindFirstChild("Baseplate")
-	if baseplate and baseplate:IsA("BasePart") then
-		center = Vector3.new(baseplate.Position.X, baseplate.Position.Y + baseplate.Size.Y * 0.5, baseplate.Position.Z)
-	end
-
-	for _, radius in { 35, 70, 110 } do
-		for i = 1, 8 do
-			local angle = (i / 8) * math.pi * 2
-			local probeOrigin = Vector3.new(center.X + math.cos(angle) * radius, center.Y + 90, center.Z + math.sin(angle) * radius)
-			local hit = workspace:Raycast(probeOrigin, Vector3.new(0, -140, 0), rayParams)
-			if hit then
-				table.insert(candidates, hit.Position + Vector3.new(0, 3, 0))
+	-- Prioridad 1 (Bloque 6): SurvivorSpawns del mapa activo
+	local getSpawnsHook = getMapHook("GetActiveMapSpawns")
+	if getSpawnsHook then
+		local ok, spawns = pcall(function()
+			return getSpawnsHook:Invoke()
+		end)
+		if ok and typeof(spawns) == "table" and typeof(spawns.Survivors) == "table" then
+			for _, pt in spawns.Survivors do
+				table.insert(candidates, pt)
 			end
 		end
 	end
 
+	-- Fallback si no hay mapa activo cargado
 	if #candidates == 0 then
-		return center + Vector3.new(0, 5, 0)
+		local rayParams = RaycastParams.new()
+		rayParams.FilterType = Enum.RaycastFilterType.Exclude
+		local exclude: { Instance } = {}
+		for _, p in Players:GetPlayers() do
+			if p.Character then
+				table.insert(exclude, p.Character)
+			end
+		end
+		rayParams.FilterDescendantsInstances = exclude
+
+		local center = Vector3.new(0, 0, 0)
+		local baseplate = workspace:FindFirstChild("Baseplate")
+		if baseplate and baseplate:IsA("BasePart") then
+			center = Vector3.new(baseplate.Position.X, baseplate.Position.Y + baseplate.Size.Y * 0.5, baseplate.Position.Z)
+		end
+
+		for _, radius in { 35, 70, 110 } do
+			for i = 1, 8 do
+				local angle = (i / 8) * math.pi * 2
+				local probeOrigin = Vector3.new(center.X + math.cos(angle) * radius, center.Y + 90, center.Z + math.sin(angle) * radius)
+				local hit = workspace:Raycast(probeOrigin, Vector3.new(0, -140, 0), rayParams)
+				if hit then
+					table.insert(candidates, hit.Position + Vector3.new(0, 3, 0))
+				end
+			end
+		end
+		if #candidates == 0 then
+			return center + Vector3.new(0, 5, 0)
+		end
 	end
 
 	if #monsterPositions == 0 then
@@ -1396,11 +1973,11 @@ local function revivePlayerInternal(player: Player): boolean
 
 	local capturedRoundId = currentRoundId
 
-	-- Asignar rol Survivor con escudo y 2 balas de Arma Congeladora
+	-- Asignar rol Survivor con escudo y balas de Revivir configuradas
 	assignRole(player, "Survivor", {
 		IsFrozen = false,
 		IsGhost = false,
-		FreezeAmmo = 2,
+		FreezeAmmo = GameConfig.REVIVE_AMMO,
 		HasShield = true,
 	})
 
@@ -1431,7 +2008,7 @@ local function revivePlayerInternal(player: Player): boolean
 		root.CFrame = CFrame.new(safePos + Vector3.new(0, 2, 0))
 		root.AssemblyLinearVelocity = Vector3.zero
 
-		setAttributeOnPlayerAndCharacter(player, "FreezeAmmo", 2)
+		setAttributeOnPlayerAndCharacter(player, "FreezeAmmo", GameConfig.REVIVE_AMMO)
 		setAttributeOnPlayerAndCharacter(player, "HasShield", true)
 
 		local shield = Instance.new("ForceField")
@@ -1594,6 +2171,67 @@ local function setBossHealthInternal(player: Player, newHealth: number): number
 	return clamped
 end
 
+local function reserveNextMonsterInternal(player: Player): (boolean, string?)
+	if not player.Parent then
+		return false, "Jugador no disponible."
+	end
+	if reservedNextMonster ~= nil and reservedNextMonster.Parent ~= nil then
+		if reservedNextMonster == player then
+			return false, "Ya tienes reservado ser el Monstruo en la próxima ronda."
+		end
+		return false, ("Ya reservó %s para la próxima ronda. ¡Intenta en la siguiente!"):format(reservedNextMonster.DisplayName)
+	end
+	reservedNextMonster = player
+	NextMonsterNameValue.Value = player.DisplayName
+	notifyAll(("👹 ¡%s reservó ser el Monstruo en la próxima ronda!"):format(player.DisplayName), "danger", 4.5)
+	return true, nil
+end
+
+local function getNextMonsterReservedInternal(): Player?
+	if reservedNextMonster ~= nil and reservedNextMonster.Parent ~= nil then
+		return reservedNextMonster
+	end
+	reservedNextMonster = nil
+	NextMonsterNameValue.Value = ""
+	return nil
+end
+
+local function applyTimedFreezeInternal(target: Player, duration: number): boolean
+	if currentPhase ~= "Playing" or not target.Parent or duration <= 0 then
+		return false
+	end
+	if target:GetAttribute("IsRespawning") == true then
+		return false
+	end
+
+	local now = os.clock()
+	local newUntil = math.max(timedFreezeUntil[target] or 0, now + duration)
+	timedFreezeUntil[target] = newUntil
+
+	local token = (timedFreezeTokens[target] or 0) + 1
+	timedFreezeTokens[target] = token
+	local capturedRoundId = currentRoundId
+
+	setFrozen(target, true)
+
+	local waitTime = math.max(0.05, newUntil - now)
+	task.delay(waitTime, function()
+		if timedFreezeTokens[target] ~= token or currentRoundId ~= capturedRoundId then
+			return
+		end
+		if currentPhase ~= "Playing" or not target.Parent then
+			return
+		end
+		if target:GetAttribute("IsRespawning") == true then
+			return
+		end
+		timedFreezeUntil[target] = nil
+		setFrozen(target, false)
+	end)
+
+	return true
+end
+
 -- Exponer ganchos en ServerStorage.RoundHooks
 do
 	local hooksFolder = getOrCreateFolder(ServerStorage, "RoundHooks")
@@ -1615,6 +2253,9 @@ do
 	registerHook("TriggerMonsterDefeatedVictory", triggerMonsterDefeatedVictoryInternal)
 	registerHook("AwardCoins", GiveCoins)
 	registerHook("SetBossHealth", setBossHealthInternal)
+	registerHook("ReserveNextMonster", reserveNextMonsterInternal)
+	registerHook("GetNextMonsterReserved", getNextMonsterReservedInternal)
+	registerHook("ApplyTimedFreeze", applyTimedFreezeInternal)
 end
 
 task.spawn(runRoundLoop)

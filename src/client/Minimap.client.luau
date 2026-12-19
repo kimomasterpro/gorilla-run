@@ -47,6 +47,7 @@ local ORB_COLOR = Color3.fromRGB(255, 224, 82)
 local PING_COLOR = Color3.fromRGB(255, 58, 58)
 local BORDER_NORMAL = Color3.fromRGB(72, 82, 108)
 local BORDER_JAMMED = Color3.fromRGB(255, 72, 72)
+local BORDER_PROTECTED = Color3.fromRGB(72, 224, 130)
 
 --------------------------------------------------------------------------------
 -- Construcción de UI del Minimapa
@@ -247,6 +248,32 @@ local jamLabelCorner = Instance.new("UICorner")
 jamLabelCorner.CornerRadius = UDim.new(0, 8)
 jamLabelCorner.Parent = jamLabel
 
+-- Etiqueta verde "PEM PROTEGIDO" visible durante el EMP cuando tienes Inhibidor PEM
+local protectedTag = Instance.new("TextLabel")
+protectedTag.Name = "EMPProtectedTag"
+protectedTag.BackgroundColor3 = Color3.fromRGB(16, 46, 28)
+protectedTag.BackgroundTransparency = 0.14
+protectedTag.AnchorPoint = Vector2.new(0.5, 0)
+protectedTag.Position = UDim2.new(0, 14 + MAP_SIZE * 0.5, 0, 66 + MAP_SIZE + 6)
+protectedTag.Size = UDim2.fromOffset(124, 22)
+protectedTag.Font = Enum.Font.GothamBlack
+protectedTag.TextSize = 10
+protectedTag.TextColor3 = BORDER_PROTECTED
+protectedTag.Text = "🛡️ PEM PROTEGIDO"
+protectedTag.Visible = false
+protectedTag.ZIndex = 12
+protectedTag.Parent = screenGui
+
+local protectedTagCorner = Instance.new("UICorner")
+protectedTagCorner.CornerRadius = UDim.new(1, 0)
+protectedTagCorner.Parent = protectedTag
+
+local protectedTagStroke = Instance.new("UIStroke")
+protectedTagStroke.Color = BORDER_PROTECTED
+protectedTagStroke.Thickness = 1.2
+protectedTagStroke.Transparency = 0.25
+protectedTagStroke.Parent = protectedTag
+
 --------------------------------------------------------------------------------
 -- Pools de puntos (Sobrevivientes aliados y Orbes de luz)
 --------------------------------------------------------------------------------
@@ -373,6 +400,7 @@ RunService.RenderStepped:Connect(function()
 	local visible = shouldShowMinimap()
 	mapFrame.Visible = visible
 	if not visible then
+		protectedTag.Visible = false
 		if next(survivorDots) ~= nil or next(orbDots) ~= nil or pingContainer.Visible then
 			clearPools()
 		end
@@ -380,8 +408,12 @@ RunService.RenderStepped:Connect(function()
 		return
 	end
 
-	-- Interferencia EMP: ocultar todos los puntos y animar estática
-	if EMPMinimapJammedValue.Value then
+	local hasInhibitor = LocalPlayer:GetAttribute("HasEMPInhibitor") == true
+	local empJammed = EMPMinimapJammedValue.Value
+
+	-- Interferencia EMP: ignorada si el jugador tiene el Inhibidor de Señal PEM
+	if empJammed and not hasInhibitor then
+		protectedTag.Visible = false
 		markersLayer.Visible = false
 		playerArrow.Visible = false
 		northLabel.Visible = false
@@ -401,7 +433,8 @@ RunService.RenderStepped:Connect(function()
 	markersLayer.Visible = true
 	playerArrow.Visible = true
 	northLabel.Visible = true
-	frameStroke.Color = BORDER_NORMAL
+	protectedTag.Visible = empJammed and hasInhibitor
+	frameStroke.Color = if empJammed and hasInhibitor then BORDER_PROTECTED else BORDER_NORMAL
 
 	local localChar = LocalPlayer.Character
 	local localRoot = if localChar then localChar:FindFirstChild("HumanoidRootPart") else nil

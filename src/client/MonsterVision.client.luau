@@ -174,7 +174,8 @@ RunService.RenderStepped:Connect(function()
 	local localPos = if localRoot and localRoot:IsA("BasePart") then localRoot.Position else nil
 
 	local now = os.clock()
-	local globalVision = GlobalVisionActiveValue.Value or EMPVisionActiveValue.Value
+	local globalVision = GlobalVisionActiveValue.Value
+	local empVision = EMPVisionActiveValue.Value
 
 	for _, player in Players:GetPlayers() do
 		if player == LocalPlayer then
@@ -188,8 +189,12 @@ RunService.RenderStepped:Connect(function()
 			continue
 		end
 
-		if globalVision then
-			-- Visión global absoluta (5 s iniciales)
+		-- Bloque 5: el Inhibidor PEM oculta al Sobreviviente de la visión EMP (no de la visión inicial ni del ruido)
+		local hasInhibitor = player:GetAttribute("HasEMPInhibitor") == true
+		local showAbsoluteVision = globalVision or (empVision and not hasInhibitor)
+
+		if showAbsoluteVision then
+			-- Visión absoluta roja (5 s iniciales o 4 s de EMP sin inhibidor)
 			local highlight = getOrCreateHighlight(player, character)
 			highlight.FillColor = GLOBAL_FILL_COLOR
 			highlight.OutlineColor = GLOBAL_OUTLINE_COLOR

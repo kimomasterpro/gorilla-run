@@ -53,6 +53,7 @@ end
 local remotesFolder = getOrCreateFolder(ReplicatedStorage, "Remotes")
 local ShowOffer = getOrCreateRemoteEvent(remotesFolder, "ShowOffer")
 local RequestPurchaseOffer = getOrCreateRemoteEvent(remotesFolder, "RequestPurchaseOffer")
+local RequestNextMonster = getOrCreateRemoteEvent(remotesFolder, "RequestNextMonster")
 local OfferResult = getOrCreateRemoteEvent(remotesFolder, "OfferResult")
 local ShowNotification = getOrCreateRemoteEvent(remotesFolder, "ShowNotification")
 
@@ -65,6 +66,8 @@ local SurvivorsAliveValue = roundStateFolder:WaitForChild("SurvivorsAlive") :: I
 local hooksFolder = ServerStorage:WaitForChild("RoundHooks")
 local RevivePlayerHook = hooksFolder:WaitForChild("RevivePlayer") :: BindableFunction
 local UpgradeToApexHook = hooksFolder:WaitForChild("UpgradeToApex") :: BindableFunction
+local ReserveNextMonsterHook = hooksFolder:WaitForChild("ReserveNextMonster") :: BindableFunction
+local GetNextMonsterReservedHook = hooksFolder:WaitForChild("GetNextMonsterReserved") :: BindableFunction
 
 --------------------------------------------------------------------------------
 -- Registro de compras por ronda e idempotencia de recibos
@@ -250,6 +253,97 @@ RequestPurchaseOffer.OnServerEvent:Connect(function(player: Player, offerType: a
 end)
 
 --------------------------------------------------------------------------------
+-- RemoteEvent: RequestNextMonster (Ser Monstruo la próxima ronda — 29 R$)
+--------------------------------------------------------------------------------
+local function grantNextMonsterBenefit(player: Player, isStudioTest: boolean): boolean
+	local reservedOk: boolean, errMsg: string? = ReserveNextMonsterHook:Invoke(player)
+	if not reservedOk then
+		local msg = errMsg or "No se pudo reservar el turno de Monstruo."
+		OfferResult:FireClient(player, {
+			Success = false,
+			OfferType = "NextMonster",
+			Message = msg,
+		})
+		ShowNotification:FireClient(player, {
+			Text = msg,
+			Kind = "info",
+			Duration = 3.5,
+		})
+		return false
+	end
+
+	local message = if isStudioTest
+		then "Compra de prueba (Studio) aplicada: ¡Serás el próximo Monstruo!"
+		else "👹 ¡Reservado! Serás el Monstruo Principal la próxima ronda."
+
+	OfferResult:FireClient(player, {
+		Success = true,
+		OfferType = "NextMonster",
+		Message = message,
+	})
+	ShowNotification:FireClient(player, {
+		Text = message,
+		Kind = "reward",
+		Duration = 4,
+	})
+	return true
+end
+
+RequestNextMonster.OnServerEvent:Connect(function(player: Player)
+	local existingReserved: Player? = GetNextMonsterReservedHook:Invoke()
+	if existingReserved ~= nil then
+		local msg = if existingReserved == player
+			then "Ya tienes reservado ser el Monstruo en la próxima ronda."
+			else ("Ya reservó %s para la próxima ronda. ¡Inténtalo en la siguiente!"):format(existingReserved.DisplayName)
+		OfferResult:FireClient(player, {
+			Success = false,
+			OfferType = "NextMonster",
+			Message = msg,
+		})
+		ShowNotification:FireClient(player, {
+			Text = msg,
+			Kind = "info",
+			Duration = 3.5,
+		})
+		return
+	end
+
+	local productId = GameConfig.NEXT_MONSTER_PRODUCT_ID
+
+	-- Modo prueba SOLO en Roblox Studio
+	if RunService:IsStudio() and (GameConfig.DEV_TEST_FREE_PURCHASES == true or productId == 0) then
+		grantNextMonsterBenefit(player, true)
+		return
+	end
+
+	if productId <= 0 then
+		local msg = "Producto de 29 R$ aún no configurado."
+		OfferResult:FireClient(player, {
+			Success = false,
+			OfferType = "NextMonster",
+			Message = msg,
+		})
+		ShowNotification:FireClient(player, {
+			Text = msg,
+			Kind = "info",
+			Duration = 3,
+		})
+		return
+	end
+
+	local ok = pcall(function()
+		MarketplaceService:PromptProductPurchase(player, productId)
+	end)
+	if not ok then
+		OfferResult:FireClient(player, {
+			Success = false,
+			OfferType = "NextMonster",
+			Message = "No se pudo abrir la ventana de compra.",
+		})
+	end
+end)
+
+--------------------------------------------------------------------------------
 -- MarketplaceService.ProcessReceipt (autoridad estricta en compras reales)
 --------------------------------------------------------------------------------
 MarketplaceService.ProcessReceipt = function(receiptInfo): Enum.ProductPurchaseDecision
@@ -264,6 +358,17 @@ MarketplaceService.ProcessReceipt = function(receiptInfo): Enum.ProductPurchaseD
 	end
 
 	local productId = receiptInfo.ProductId
+
+	-- Producto 29 R$: Ser Monstruo la próxima ronda
+	if GameConfig.NEXT_MONSTER_PRODUCT_ID > 0 and productId == GameConfig.NEXT_MONSTER_PRODUCT_ID then
+		local reserved = grantNextMonsterBenefit(player, false)
+		if reserved then
+			processedReceipts[purchaseId] = true
+			return Enum.ProductPurchaseDecision.PurchaseGranted
+		end
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+
 	local offerType: string? = nil
 
 	if GameConfig.REVIVE_PRODUCT_ID > 0 and productId == GameConfig.REVIVE_PRODUCT_ID then

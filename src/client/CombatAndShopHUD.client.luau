@@ -774,7 +774,9 @@ RunService.RenderStepped:Connect(function()
 	if showGun then
 		local ammoAttr = LocalPlayer:GetAttribute("FreezeAmmo")
 		local ammo = if typeof(ammoAttr) == "number" then math.max(0, math.floor(ammoAttr)) else 0
-		freezeAmmoLabel.Text = ("%d / %d"):format(ammo, GameConfig.FREEZE_GUN_AMMO)
+		local extraCfg = GameConfig.GetEquipmentConfig("ExtraAmmo")
+		local maxAmmo = if extraCfg and extraCfg.MaxTotalAmmo then extraCfg.MaxTotalAmmo else 4
+		freezeAmmoLabel.Text = ("%d / %d"):format(ammo, maxAmmo)
 
 		local serverReadyAttr = LocalPlayer:GetAttribute("FreezeGunReadyAt")
 		local serverRem = if typeof(serverReadyAttr) == "number"

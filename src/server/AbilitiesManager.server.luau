@@ -15,6 +15,7 @@
 --------------------------------------------------------------------------------
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
 local Lighting = game:GetService("Lighting")
 local TweenService = game:GetService("TweenService")
 local Debris = game:GetService("Debris")
@@ -91,6 +92,7 @@ type LightingSnapshot = {
 local empActive = false
 local empSessionId = 0
 local savedLighting: LightingSnapshot? = nil
+local baseLighting: LightingSnapshot? = nil
 local activeLightingTween: Tween? = nil
 local disabledWorkspaceLights: { [Light]: boolean } = {}
 
@@ -143,17 +145,44 @@ local function isProtectedLight(light: Light): boolean
 	return false
 end
 
+local function captureCurrentLighting(): LightingSnapshot
+	return {
+		Brightness = Lighting.Brightness,
+		Ambient = Lighting.Ambient,
+		OutdoorAmbient = Lighting.OutdoorAmbient,
+		FogEnd = Lighting.FogEnd,
+		FogStart = Lighting.FogStart,
+		FogColor = Lighting.FogColor,
+	}
+end
+
+local function refreshBaseLighting(): boolean
+	-- Si no hay un apagón EMP activo, actualizamos la iluminación base del mapa actual
+	if not empActive then
+		cancelLightingTween()
+		savedLighting = nil
+		baseLighting = captureCurrentLighting()
+	end
+	return true
+end
+
+do
+	local abilityHooks = getOrCreateFolder(ServerStorage, "AbilityHooks")
+	local existing = abilityHooks:FindFirstChild("RefreshBaseLighting")
+	if existing then
+		existing:Destroy()
+	end
+	local fn = Instance.new("BindableFunction")
+	fn.Name = "RefreshBaseLighting"
+	fn.OnInvoke = refreshBaseLighting
+	fn.Parent = abilityHooks
+	baseLighting = captureCurrentLighting()
+end
+
 local function applyEMPBlackout()
-	-- Guardamos los valores originales solo una vez por ciclo de apagón
+	-- Guardamos la iluminación base del mapa actual antes de oscurecer
 	if savedLighting == nil then
-		savedLighting = {
-			Brightness = Lighting.Brightness,
-			Ambient = Lighting.Ambient,
-			OutdoorAmbient = Lighting.OutdoorAmbient,
-			FogEnd = Lighting.FogEnd,
-			FogStart = Lighting.FogStart,
-			FogColor = Lighting.FogColor,
-		}
+		savedLighting = baseLighting or captureCurrentLighting()
 	end
 
 	-- Apagamos temporalmente todas las luces del mapa excepto bengalas/orbes de fantasma
